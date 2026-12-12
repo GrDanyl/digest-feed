@@ -86,15 +86,42 @@ async function sendMessage(text) {
     disable_web_page_preview: true,
   });
 
+  // Network failures (timeouts, unreachable host) and Telegram 5xx errors are
+  // usually transient on GitHub runners, so retry them with a growing delay.
+  const retryDelaysSec = [10, 20, 40, 60, 90, 120];
+  let attempt = 0;
+  const retryOrFail = async (reason) => {
+    if (attempt >= retryDelaysSec.length) {
+      console.error(`Giving up after ${attempt + 1} attempts: ${reason}`);
+      process.exit(1);
+    }
+    const waitSec = retryDelaysSec[attempt++];
+    console.error(`${reason}; retrying in ${waitSec}s (attempt ${attempt + 1})`);
+    await new Promise((r) => setTimeout(r, waitSec * 1000));
+  };
+
   for (;;) {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body,
-    });
-    const data = await res.json();
+    let res;
+    let data;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+        signal: AbortSignal.timeout(30_000),
+      });
+      data = await res.json();
+    } catch (err) {
+      await retryOrFail(`Network error: ${err.cause?.code ?? err.message}`);
+      continue;
+    }
 
     if (data.ok) return;
+
+    if (res.status >= 500) {
+      await retryOrFail(`Telegram server error ${res.status}`);
+      continue;
+    }
 
     if (res.status === 429 && data.parameters?.retry_after) {
       const waitSec = data.parameters.retry_after;
